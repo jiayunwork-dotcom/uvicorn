@@ -18,9 +18,21 @@ from uvicorn._types import (
     HTTPResponseStartEvent,
     HTTPScope,
 )
+from uvicorn.client_concurrency import (
+    ClientConcurrencyPermit,
+    get_client_concurrency_limiter,
+    get_client_concurrency_trusted_hosts,
+    resolve_client_key,
+)
 from uvicorn.config import Config
 from uvicorn.logging import TRACE_LOG_LEVEL
-from uvicorn.protocols.http.flow_control import CLOSE_HEADER, HIGH_WATER_LIMIT, FlowControl, service_unavailable
+from uvicorn.protocols.http.flow_control import (
+    CLOSE_HEADER,
+    HIGH_WATER_LIMIT,
+    FlowControl,
+    service_unavailable,
+    too_many_requests,
+)
 from uvicorn.protocols.utils import get_client_addr, get_local_addr, get_path_with_query_string, get_remote_addr, is_ssl
 from uvicorn.server import ServerState
 
@@ -62,6 +74,13 @@ class H11Protocol(asyncio.Protocol):
         self.root_path = config.root_path
         self.limit_concurrency = config.limit_concurrency
         self.app_state = app_state
+
+        # Per-client concurrency limiting
+        self.client_concurrency_limiter = get_client_concurrency_limiter(server_state, config)
+        self.client_concurrency_trusted_hosts = (
+            get_client_concurrency_trusted_hosts(config) if self.client_concurrency_limiter is not None else None
+        )
+        self.client_permits: set[ClientConcurrencyPermit] = set()
 
         # Timeouts
         self.timeout_keep_alive_task: asyncio.TimerHandle | None = None
@@ -106,6 +125,10 @@ class H11Protocol(asyncio.Protocol):
         if self.logger.level <= TRACE_LOG_LEVEL:
             prefix = "%s:%d - " % self.client if self.client else ""
             self.logger.log(TRACE_LOG_LEVEL, "%sHTTP connection lost", prefix)
+
+        # The protocol exchange is over for every request on this connection.
+        for permit in tuple(self.client_permits):
+            permit.exchange_finished()
 
         if self.cycle and not self.cycle.response_complete:
             self.cycle.disconnected = True
@@ -247,7 +270,7 @@ class H11Protocol(asyncio.Protocol):
                     message_event=asyncio.Event(),
                     on_response=self.on_response_complete,
                 )
-                task = self.loop.create_task(self.cycle.run_asgi(app))
+                task = self.loop.create_task(self._run_cycle_with_client_limit(self.cycle, app))
                 task.add_done_callback(self.tasks.discard)
                 self.tasks.add(task)
 
@@ -287,6 +310,31 @@ class H11Protocol(asyncio.Protocol):
         protocol.connection_made(self.transport)
         protocol.data_received(b"".join(output))
         self.transport.set_protocol(protocol)
+
+    def _acquire_client_slot(self, cycle: RequestResponseCycle, app: ASGI3Application) -> ASGI3Application:
+        """
+        Acquire a per-client concurrency slot for the request, attaching it to
+        the cycle. Returns the application to run: a 429 response if the
+        client has exhausted its allowance, in which case the app is not called.
+        """
+        if app is not self.app or self.client_concurrency_limiter is None:
+            return app
+        key = resolve_client_key(self.client, cycle.scope["headers"], self.client_concurrency_trusted_hosts)
+        permit = self.client_concurrency_limiter.acquire(key)
+        if permit is None:
+            self.logger.warning("Exceeded client concurrency limit.")
+            return too_many_requests
+        cycle.permit = permit
+        permit.on_release = self.client_permits.discard
+        self.client_permits.add(permit)
+        return app
+
+    async def _run_cycle_with_client_limit(self, cycle: RequestResponseCycle, app: ASGI3Application) -> None:
+        # The slot is acquired when the request actually starts processing,
+        # so that a previous request on this connection whose app call has
+        # already exited does not hold its slot anymore.
+        app = self._acquire_client_slot(cycle, app)
+        await cycle.run_asgi(app)
 
     def send_400_response(self, msg: str) -> None:
         reason = STATUS_PHRASES[400]
@@ -397,6 +445,10 @@ class RequestResponseCycle:
         self.response_started = False
         self.response_complete = False
 
+        # Per-client concurrency slot, if any. Held until the app call has
+        # exited *and* the response is sent or the connection is lost.
+        self.permit: ClientConcurrencyPermit | None = None
+
     # ASGI exception wrapper
     async def run_asgi(self, app: ASGI3Application) -> None:
         try:
@@ -425,6 +477,8 @@ class RequestResponseCycle:
                 self.transport.close()
         finally:
             self.on_response = lambda: None
+            if self.permit is not None:
+                self.permit.app_exited()
 
     async def send_500_response(self) -> None:
         response_start_event: HTTPResponseStartEvent = {
@@ -503,6 +557,9 @@ class RequestResponseCycle:
             # Handle response completion
             if not more_body:
                 self.response_complete = True
+                if self.permit is not None:
+                    # The protocol exchange for this request is over.
+                    self.permit.exchange_finished()
                 self.message_event.set()
                 output = self.conn.send(event=h11.EndOfMessage())
                 self.transport.write(output)

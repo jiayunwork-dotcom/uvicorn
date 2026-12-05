@@ -259,6 +259,13 @@ def print_version(ctx: click.Context, param: click.Parameter, value: bool) -> No
     help="Maximum number of concurrent connections or tasks to allow, before issuing HTTP 503 responses.",
 )
 @click.option(
+    "--limit-client-concurrency",
+    type=int,
+    default=None,
+    help="Maximum number of concurrent requests or connections to allow per client IP, "
+    "before issuing HTTP 429 responses.",
+)
+@click.option(
     "--backlog",
     type=int,
     default=2048,
@@ -393,6 +400,7 @@ def main(
     forwarded_allow_ips: str,
     root_path: str,
     limit_concurrency: int,
+    limit_client_concurrency: int,
     backlog: int,
     limit_max_requests: int,
     timeout_keep_alive: int,
@@ -442,6 +450,7 @@ def main(
         forwarded_allow_ips=forwarded_allow_ips,
         root_path=root_path,
         limit_concurrency=limit_concurrency,
+        limit_client_concurrency=limit_client_concurrency,
         backlog=backlog,
         limit_max_requests=limit_max_requests,
         timeout_keep_alive=timeout_keep_alive,
@@ -494,6 +503,7 @@ def run(
     forwarded_allow_ips: list[str] | str | None = None,
     root_path: str = "",
     limit_concurrency: int | None = None,
+    limit_client_concurrency: int | None = None,
     backlog: int = 2048,
     limit_max_requests: int | None = None,
     timeout_keep_alive: int = 5,
@@ -547,6 +557,7 @@ def run(
         forwarded_allow_ips=forwarded_allow_ips,
         root_path=root_path,
         limit_concurrency=limit_concurrency,
+        limit_client_concurrency=limit_client_concurrency,
         backlog=backlog,
         limit_max_requests=limit_max_requests,
         timeout_keep_alive=timeout_keep_alive,

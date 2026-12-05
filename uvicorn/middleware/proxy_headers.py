@@ -1,8 +1,32 @@
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Iterable
 
 from uvicorn._types import ASGI3Application, ASGIReceiveCallable, ASGISendCallable, Scope
+
+
+def resolve_forwarded_client_host(
+    client: tuple[str, int] | None,
+    headers: Iterable[tuple[bytes, bytes]],
+    trusted_hosts: _TrustedHosts,
+) -> str | None:
+    """Resolve the client host following Uvicorn's trusted proxy rules.
+
+    Returns the host that `ProxyHeadersMiddleware` would place into
+    `scope["client"]` for the given connecting `client` and request `headers`,
+    or `None` if the middleware would leave `scope["client"]` unchanged.
+    """
+    client_host = client[0] if client else None
+
+    if client_host in trusted_hosts:
+        headers_dict = dict(headers)
+
+        if b"x-forwarded-for" in headers_dict:
+            x_forwarded_for = headers_dict[b"x-forwarded-for"].decode("latin1")
+            return trusted_hosts.get_trusted_client_host(x_forwarded_for) or None
+
+    return None
 
 
 class ProxyHeadersMiddleware:
@@ -43,19 +67,17 @@ class ProxyHeadersMiddleware:
                     else:
                         scope["scheme"] = x_forwarded_proto
 
-            if b"x-forwarded-for" in headers:
-                x_forwarded_for = headers[b"x-forwarded-for"].decode("latin1")
-                host = self.trusted_hosts.get_trusted_client_host(x_forwarded_for)
+            host = resolve_forwarded_client_host(client_addr, scope["headers"], self.trusted_hosts)
 
-                if host:
-                    # If the x-forwarded-for header is empty then host is an empty string.
-                    # Only set the client if we actually got something usable.
-                    # See: https://github.com/encode/uvicorn/issues/1068
+            if host:
+                # If the x-forwarded-for header is empty then host is an empty string.
+                # Only set the client if we actually got something usable.
+                # See: https://github.com/encode/uvicorn/issues/1068
 
-                    # We've lost the connecting client's port information by now,
-                    # so only include the host.
-                    port = 0
-                    scope["client"] = (host, port)
+                # We've lost the connecting client's port information by now,
+                # so only include the host.
+                port = 0
+                scope["client"] = (host, port)
 
         return await self.app(scope, receive, send)
 

@@ -52,3 +52,18 @@ async def service_unavailable(scope: Scope, receive: ASGIReceiveCallable, send: 
         }
     )
     await send({"type": "http.response.body", "body": b"Service Unavailable", "more_body": False})
+
+
+async def too_many_requests(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 429,
+            "headers": [
+                (b"content-type", b"text/plain; charset=utf-8"),
+                (b"content-length", b"17"),
+                (b"connection", b"close"),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": b"Too Many Requests", "more_body": False})

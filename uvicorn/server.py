@@ -21,6 +21,7 @@ import click
 from uvicorn.config import Config, create_ssl_context
 
 if TYPE_CHECKING:
+    from uvicorn.client_concurrency import ClientConcurrencyLimiter
     from uvicorn.protocols.http.h11_impl import H11Protocol
     from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol
     from uvicorn.protocols.websockets.websockets_impl import WebSocketProtocol
@@ -49,6 +50,9 @@ class ServerState:
         self.connections: set[Protocols] = set()
         self.tasks: set[asyncio.Task[None]] = set()
         self.default_headers: list[tuple[bytes, bytes]] = []
+        # Per-client concurrency accounting, shared by the HTTP and WebSocket
+        # protocol instances of this server. Created lazily from the config.
+        self.client_concurrency_limiter: ClientConcurrencyLimiter | None = None
 
 
 class Server:

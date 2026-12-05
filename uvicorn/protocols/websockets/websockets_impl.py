@@ -30,6 +30,12 @@ from uvicorn._types import (
     WebSocketScope,
     WebSocketSendEvent,
 )
+from uvicorn.client_concurrency import (
+    ClientConcurrencyPermit,
+    get_client_concurrency_limiter,
+    get_client_concurrency_trusted_hosts,
+    resolve_client_key,
+)
 from uvicorn.config import Config
 from uvicorn.logging import TRACE_LOG_LEVEL
 from uvicorn.protocols.utils import (
@@ -79,6 +85,13 @@ class WebSocketProtocol(WebSocketServerProtocol):
         # Shared server state
         self.connections = server_state.connections
         self.tasks = server_state.tasks
+
+        # Per-client concurrency limiting
+        self.client_concurrency_limiter = get_client_concurrency_limiter(server_state, config)
+        self.client_concurrency_trusted_hosts = (
+            get_client_concurrency_trusted_hosts(config) if self.client_concurrency_limiter is not None else None
+        )
+        self.client_permit: ClientConcurrencyPermit | None = None
 
         # Connection state
         self.transport: asyncio.Transport = None  # type: ignore[assignment]
@@ -139,6 +152,10 @@ class WebSocketProtocol(WebSocketServerProtocol):
             prefix = "%s:%d - " % self.client if self.client else ""
             self.logger.log(TRACE_LOG_LEVEL, "%sWebSocket connection lost", prefix)
 
+        if self.client_permit is not None:
+            # The connection is gone, so the protocol exchange is over.
+            self.client_permit.exchange_finished()
+
         self.lost_connection_before_handshake = not self.handshake_completed_event.is_set()
         self.handshake_completed_event.set()
         super().connection_lost(exc)
@@ -197,6 +214,24 @@ class WebSocketProtocol(WebSocketServerProtocol):
             "state": self.app_state.copy(),
             "extensions": {"websocket.http.response": {}},
         }
+        if self.client_concurrency_limiter is not None:
+            key = resolve_client_key(self.client, asgi_headers, self.client_concurrency_trusted_hosts)
+            permit = self.client_concurrency_limiter.acquire(key)
+            if permit is None:
+                # The client exhausted its allowance: refuse the handshake
+                # with an HTTP 429 response, before upgrading, and do not
+                # call the application.
+                self.logger.warning("Exceeded client concurrency limit.")
+                return (
+                    http.HTTPStatus.TOO_MANY_REQUESTS,
+                    [
+                        ("content-type", "text/plain; charset=utf-8"),
+                        ("content-length", "17"),
+                        ("connection", "close"),
+                    ],
+                    b"Too Many Requests",
+                )
+            self.client_permit = permit
         task = self.loop.create_task(self.run_asgi())
         task.add_done_callback(self.on_task_complete)
         self.tasks.add(task)
@@ -263,6 +298,9 @@ class WebSocketProtocol(WebSocketServerProtocol):
                 self.logger.error("ASGI callable should return None, but returned '%s'.", result)
                 await self.handshake_completed_event.wait()
                 self.transport.close()
+        finally:
+            if self.client_permit is not None:
+                self.client_permit.app_exited()
 
     async def asgi_send(self, message: ASGISendEvent) -> None:
         message_type = message["type"]

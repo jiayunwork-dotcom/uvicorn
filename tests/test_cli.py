@@ -67,6 +67,29 @@ def test_cli_headers() -> None:
     ]
 
 
+def test_cli_limit_client_concurrency() -> None:
+    runner = CliRunner()
+
+    with mock.patch.object(main, "run") as mock_run:
+        result = runner.invoke(cli, ["tests.test_cli:App", "--limit-client-concurrency", "10"])
+
+    assert result.output == ""
+    assert result.exit_code == 0
+    mock_run.assert_called_once()
+    assert mock_run.call_args[1]["limit_client_concurrency"] == 10
+
+
+def test_cli_limit_client_concurrency_default() -> None:
+    runner = CliRunner()
+
+    with mock.patch.object(main, "run") as mock_run:
+        result = runner.invoke(cli, ["tests.test_cli:App"])
+
+    assert result.exit_code == 0
+    mock_run.assert_called_once()
+    assert mock_run.call_args[1]["limit_client_concurrency"] is None
+
+
 def test_cli_call_server_run() -> None:
     runner = CliRunner()
 

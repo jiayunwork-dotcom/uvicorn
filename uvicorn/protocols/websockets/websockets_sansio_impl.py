@@ -24,6 +24,12 @@ from uvicorn._types import (
     WebSocketScope,
     WebSocketSendEvent,
 )
+from uvicorn.client_concurrency import (
+    ClientConcurrencyPermit,
+    get_client_concurrency_limiter,
+    get_client_concurrency_trusted_hosts,
+    resolve_client_key,
+)
 from uvicorn.config import Config
 from uvicorn.logging import TRACE_LOG_LEVEL
 from uvicorn.protocols.utils import (
@@ -63,6 +69,13 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
         self.connections = server_state.connections
         self.tasks = server_state.tasks
         self.default_headers = server_state.default_headers
+
+        # Per-client concurrency limiting
+        self.client_concurrency_limiter = get_client_concurrency_limiter(server_state, config)
+        self.client_concurrency_trusted_hosts = (
+            get_client_concurrency_trusted_hosts(config) if self.client_concurrency_limiter is not None else None
+        )
+        self.client_permit: ClientConcurrencyPermit | None = None
 
         # Connection state
         self.transport: asyncio.Transport = None  # type: ignore[assignment]
@@ -116,6 +129,10 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
         code = 1005 if self.handshake_complete else 1006
         self.queue.put_nowait({"type": "websocket.disconnect", "code": code})
         self.connections.remove(self)
+
+        if self.client_permit is not None:
+            # The connection is gone, so the protocol exchange is over.
+            self.client_permit.exchange_finished()
 
         if self.logger.level <= TRACE_LOG_LEVEL:
             prefix = "%s:%d - " % self.client if self.client else ""
@@ -201,6 +218,17 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
             "state": self.app_state.copy(),
             "extensions": {"websocket.http.response": {}},
         }
+        if self.client_concurrency_limiter is not None:
+            key = resolve_client_key(self.client, headers, self.client_concurrency_trusted_hosts)
+            permit = self.client_concurrency_limiter.acquire(key)
+            if permit is None:
+                # The client exhausted its allowance: refuse the handshake
+                # with an HTTP 429 response, before upgrading, and do not
+                # call the application.
+                self.logger.warning("Exceeded client concurrency limit.")
+                self.send_429_response()
+                return
+            self.client_permit = permit
         self.queue.put_nowait({"type": "websocket.connect"})
         task = self.loop.create_task(self.run_asgi())
         task.add_done_callback(self.on_task_complete)
@@ -284,6 +312,16 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
             elif result is not None:
                 self.logger.error("ASGI callable should return None, but returned '%s'.", result)
                 self.transport.close()
+        finally:
+            if self.client_permit is not None:
+                self.client_permit.app_exited()
+
+    def send_429_response(self) -> None:
+        response = self.conn.reject(HTTPStatus.TOO_MANY_REQUESTS, "Too Many Requests")
+        self.conn.send_response(response)
+        output = self.conn.data_to_send()
+        self.transport.write(b"".join(output))
+        self.transport.close()
 
     def send_500_response(self) -> None:
         if self.initial_response or self.handshake_complete:

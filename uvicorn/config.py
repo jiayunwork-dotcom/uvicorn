@@ -209,6 +209,7 @@ class Config:
         forwarded_allow_ips: list[str] | str | None = None,
         root_path: str = "",
         limit_concurrency: int | None = None,
+        limit_client_concurrency: int | None = None,
         limit_max_requests: int | None = None,
         backlog: int = 2048,
         timeout_keep_alive: int = 5,
@@ -254,6 +255,7 @@ class Config:
         self.date_header = date_header
         self.root_path = root_path
         self.limit_concurrency = limit_concurrency
+        self.limit_client_concurrency = limit_client_concurrency
         self.limit_max_requests = limit_max_requests
         self.backlog = backlog
         self.timeout_keep_alive = timeout_keep_alive
@@ -337,6 +339,22 @@ class Config:
             self.forwarded_allow_ips = os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1")
         else:
             self.forwarded_allow_ips = forwarded_allow_ips  # pragma: full coverage
+
+        if self.limit_client_concurrency is not None:
+            if (
+                isinstance(self.limit_client_concurrency, bool)
+                or not isinstance(self.limit_client_concurrency, int)
+                or self.limit_client_concurrency < 1
+            ):
+                raise ValueError(
+                    f"'limit_client_concurrency' must be a positive integer, got {self.limit_client_concurrency!r}."
+                )
+            if self.proxy_headers and self.forwarded_allow_ips in ("*", ["*"]):
+                raise ValueError(
+                    "'limit_client_concurrency' cannot be combined with 'proxy_headers' "
+                    "when 'forwarded_allow_ips' trusts all hosts ('*'): any client could "
+                    "spoof the 'X-Forwarded-For' header to bypass the limit."
+                )
 
         if self.reload and self.workers > 1:
             logger.warning('"workers" flag is ignored when reloading is enabled.')
