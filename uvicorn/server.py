@@ -7,6 +7,7 @@ import os
 import platform
 import signal
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -17,7 +18,7 @@ from typing import TYPE_CHECKING, Union
 
 import click
 
-from uvicorn.config import Config
+from uvicorn.config import Config, create_ssl_context
 
 if TYPE_CHECKING:
     from uvicorn.protocols.http.h11_impl import H11Protocol
@@ -61,6 +62,123 @@ class Server:
         self.last_notified = 0.0
 
         self._captured_signals: list[int] = []
+
+        # TLS certificate rotation state. Only used when the config enables
+        # `ssl_reload`. `_tls_front_context` is the SSL context shared by all
+        # the listening sockets; its SNI callback routes every new handshake
+        # to `_tls_context`, the context of the currently effective generation.
+        self._tls_lock = threading.Lock()
+        self._tls_front_context: ssl.SSLContext | None = None
+        self._tls_context: ssl.SSLContext | None = None
+        self._tls_ca_cadata: str | None = None
+        self._tls_generation: int | None = None
+
+    @property
+    def tls_generation(self) -> int | None:
+        """
+        The generation of the TLS certificate currently in effect.
+
+        It is `0` once the server is ready with the startup certificate and
+        key, a positive integer after a successful `reload_tls()` call, and
+        `None` when TLS reloading is not enabled, the server is not ready
+        yet, or shutdown has begun.
+        """
+        return self._tls_generation
+
+    async def reload_tls(
+        self,
+        certfile: str | os.PathLike[str],
+        keyfile: str | os.PathLike[str],
+        *,
+        generation: int,
+    ) -> None:
+        """
+        Rotate the TLS certificate and private key without restarting.
+
+        The new certificate and key take effect together, only for new TLS
+        handshakes, and only on this server: listening sockets, the ASGI
+        application and established HTTPS connections are left untouched.
+
+        The TLS protocol version, client certificate verification, CA trust
+        and ciphers from startup are reused; the CA file is not read again.
+
+        :param certfile: Path to a PEM file with the new certificate chain.
+        :param keyfile: Path to a PEM file with the new unencrypted private key.
+        :param generation: A positive integer identifying the new material.
+            It must be greater than the generation currently in effect.
+            Concurrent reloads may skip numbers, but the effective generation
+            only ever increases.
+        :raises RuntimeError: If TLS reloading is not enabled, the server is
+            not ready yet, or shutdown has begun.
+        :raises ValueError: If `generation` is not a positive integer
+            (booleans excluded), or is not greater than the current generation.
+        :raises OSError: If the files cannot be opened, the PEM data cannot
+            be loaded, or the certificate and private key do not match.
+            Failed calls leave the certificate and the generation unchanged.
+        """
+        with self._tls_lock:
+            if self._tls_front_context is None or self._tls_generation is None:
+                raise RuntimeError(
+                    "TLS reload is not available: the server was not configured "
+                    "with 'ssl_reload=True', is not ready yet, or is shutting down."
+                )
+            if isinstance(generation, bool) or not isinstance(generation, int) or generation < 1:
+                raise ValueError(f"'generation' must be a positive integer, got {generation!r}.")
+            if generation <= self._tls_generation:
+                raise ValueError(
+                    f"'generation' must be greater than the current generation "
+                    f"{self._tls_generation}, got {generation}."
+                )
+            context = self._load_tls_context(certfile, keyfile)
+            self._tls_context = context
+            self._tls_generation = generation
+
+    def _tls_sni_callback(
+        self,
+        sslobj: ssl.SSLObject | ssl.SSLSocket,
+        server_name: str | None,
+        context: ssl.SSLContext,
+    ) -> None:
+        # Called during every new TLS handshake on the front context, with or
+        # without SNI. Route the handshake to the context of the generation
+        # that is effective at this moment.
+        current = self._tls_context
+        if current is not None and sslobj.context is not current:
+            sslobj.context = current
+
+    def _load_tls_context(
+        self,
+        certfile: str | os.PathLike[str],
+        keyfile: str | os.PathLike[str] | None,
+        password: str | None = None,
+    ) -> ssl.SSLContext:
+        config = self.config
+        context = create_ssl_context(
+            certfile=certfile,
+            keyfile=keyfile,
+            password=password,
+            ssl_version=config.ssl_version,
+            cert_reqs=config.ssl_cert_reqs,
+            ca_certs=None,
+            ciphers=config.ssl_ciphers,
+        )
+        if self._tls_ca_cadata is not None:
+            # Reuse the CA certificates read at startup instead of
+            # reading the CA file again.
+            context.load_verify_locations(cadata=self._tls_ca_cadata)
+        return context
+
+    def _setup_tls_reload(self) -> ssl.SSLContext:
+        config = self.config
+        assert config.ssl_certfile is not None
+        if config.ssl_ca_certs is not None:
+            with open(config.ssl_ca_certs) as file:
+                self._tls_ca_cadata = file.read()
+        context = self._load_tls_context(config.ssl_certfile, config.ssl_keyfile, config.ssl_keyfile_password)
+        context.sni_callback = self._tls_sni_callback
+        self._tls_front_context = context
+        self._tls_context = context
+        return context
 
     def run(self, sockets: list[socket.socket] | None = None) -> None:
         self.config.setup_event_loop()
@@ -113,6 +231,12 @@ class Server:
 
         loop = asyncio.get_running_loop()
 
+        ssl_context = config.ssl
+        if config.ssl is not None and config.ssl_reload:
+            # TLS reloading is enabled: serve with this server's own front
+            # context so that `reload_tls()` only affects this server.
+            ssl_context = self._setup_tls_reload()
+
         listeners: Sequence[socket.SocketType]
         if sockets is not None:  # pragma: full coverage
             # Explicitly passed a list of open sockets.
@@ -133,14 +257,14 @@ class Server:
                 is_windows = platform.system() == "Windows"
                 if config.workers > 1 and is_windows:  # pragma: py-not-win32
                     sock = _share_socket(sock)  # type: ignore[assignment]
-                server = await loop.create_server(create_protocol, sock=sock, ssl=config.ssl, backlog=config.backlog)
+                server = await loop.create_server(create_protocol, sock=sock, ssl=ssl_context, backlog=config.backlog)
                 self.servers.append(server)
             listeners = sockets
 
         elif config.fd is not None:  # pragma: py-win32
             # Use an existing socket, from a file descriptor.
             sock = socket.fromfd(config.fd, socket.AF_UNIX, socket.SOCK_STREAM)
-            server = await loop.create_server(create_protocol, sock=sock, ssl=config.ssl, backlog=config.backlog)
+            server = await loop.create_server(create_protocol, sock=sock, ssl=ssl_context, backlog=config.backlog)
             assert server.sockets is not None  # mypy
             listeners = server.sockets
             self.servers = [server]
@@ -151,7 +275,7 @@ class Server:
             if os.path.exists(config.uds):
                 uds_perms = os.stat(config.uds).st_mode  # pragma: full coverage
             server = await loop.create_unix_server(
-                create_protocol, path=config.uds, ssl=config.ssl, backlog=config.backlog
+                create_protocol, path=config.uds, ssl=ssl_context, backlog=config.backlog
             )
             os.chmod(config.uds, uds_perms)
             assert server.sockets is not None  # mypy
@@ -165,7 +289,7 @@ class Server:
                     create_protocol,
                     host=config.host,
                     port=config.port,
-                    ssl=config.ssl,
+                    ssl=ssl_context,
                     backlog=config.backlog,
                 )
             except OSError as exc:
@@ -185,6 +309,9 @@ class Server:
             pass  # pragma: full coverage
 
         self.started = True
+        if self._tls_front_context is not None:
+            # The startup certificate and key are now in effect, as generation 0.
+            self._tls_generation = 0
 
     def _log_started_message(self, listeners: Sequence[socket.SocketType]) -> None:
         config = self.config
@@ -262,6 +389,9 @@ class Server:
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
         logger.info("Shutting down")
+
+        # TLS reload is no longer available once shutdown has begun.
+        self._tls_generation = None
 
         # Stop accepting new connections.
         for server in self.servers:

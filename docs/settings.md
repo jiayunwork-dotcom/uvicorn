@@ -136,6 +136,60 @@ The [SSL context](https://docs.python.org/3/library/ssl.html#ssl.SSLContext) can
 
 To understand more about the SSL context options, please refer to the [Python documentation](https://docs.python.org/3/library/ssl.html).
 
+### Reloading TLS certificates
+
+A single-process asyncio server can rotate its TLS certificate and private key without restarting, without closing the listening sockets, and without dropping established HTTPS connections. This is enabled with `ssl_reload=True`, which is only available programmatically — there is no command line flag, since rotating requires calling the server instance directly:
+
+```python
+import asyncio
+
+import uvicorn
+
+
+async def app(scope, receive, send):
+    await send({"type": "http.response.start", "status": 204, "headers": []})
+    await send({"type": "http.response.body", "body": b""})
+
+
+config = uvicorn.Config(
+    app,
+    host="0.0.0.0",
+    port=8443,
+    ssl_certfile="certs/cert.pem",
+    ssl_keyfile="certs/key.pem",
+    ssl_reload=True,
+)
+server = uvicorn.Server(config)
+
+
+async def main():
+    serve_task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.01)
+
+    # The startup certificate is in effect, as generation 0.
+    assert server.tls_generation == 0
+
+    # ... Later on, once a new certificate has been provisioned, e.g. from
+    # a certificate manager watcher, a signal handler or an admin endpoint:
+    await server.reload_tls("certs/new-cert.pem", "certs/new-key.pem", generation=1)
+    assert server.tls_generation == 1
+
+    await serve_task
+
+
+asyncio.run(main())
+```
+
+Instead of `host`/`port`, the server may also be given one or more existing TCP listening sockets: `await server.serve(sockets=[sock1, sock2])`. A rotation then applies to handshakes arriving on any of the listening addresses.
+
+* `server.tls_generation` is a read-only property holding the generation of the TLS material currently in effect. It is `0` once the server is ready with the startup certificate and key, and `None` when `ssl_reload` is not enabled, the server is not ready yet, or shutdown has begun.
+* `await server.reload_tls(certfile, keyfile, *, generation)` loads a new certificate chain and unencrypted private key from PEM files, and returns `None` on success. It raises `RuntimeError` whenever `tls_generation` is `None`.
+* The `generation` must be a positive integer (`bool` is not accepted) and must be greater than the generation currently in effect, otherwise `ValueError` is raised. Concurrent reloads may skip numbers, but the effective generation only ever increases.
+* If the files cannot be opened, the PEM data cannot be loaded, or the certificate and private key do not match, `OSError` is raised. A failed call changes neither the certificate nor the generation.
+* Rotations reuse the TLS protocol version, client certificate verification, CA trust and ciphers from startup. The CA file is *not* read again when rotating.
+* The new certificate and its generation take effect together, only for new TLS handshakes, and only on this `Server` instance. A handshake that does not span a rotation always uses the certificate effective at that moment, with or without SNI; a handshake spanning a rotation may use any complete set of material that was effective during it. Established connections keep serving subsequent HTTP requests, and the ASGI application is not restarted.
+
 ## Resource Limits
 
 * `--limit-concurrency <int>` - Maximum number of concurrent connections or tasks to allow, before issuing HTTP 503 responses. Useful for ensuring known memory usage patterns even under over-resourced loads.
