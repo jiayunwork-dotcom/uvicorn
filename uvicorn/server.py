@@ -11,10 +11,10 @@ import ssl
 import sys
 import threading
 import time
-from collections.abc import Generator, Sequence
+from collections.abc import Coroutine, Generator, Sequence
 from email.utils import formatdate
 from types import FrameType
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Any, Union
 
 import click
 
@@ -62,6 +62,24 @@ class Server:
         self.last_notified = 0.0
 
         self._captured_signals: list[int] = []
+
+        # Listener servers created by the current `serve()` invocation. It is
+        # populated by `startup()`; initialise it here so `shutdown()` is
+        # safe even if it is reached before startup has finished.
+        self.servers: list[asyncio.base_events.Server] = []
+        # The sockets (if any) the host handed to `serve()`, captured so a
+        # later `shutdown()` call without explicit sockets still closes them.
+        self._served_sockets: list[socket.socket] | None = None
+        # `create_server`/`create_unix_server` calls running as tracked tasks
+        # so that cancellation mid-creation cannot orphan a listening socket.
+        self._server_creation_tasks: set[asyncio.Task[Any]] = set()
+
+        # Coordination and idempotency state for the single shutdown sequence.
+        self._shutdown_lock: asyncio.Lock | None = None
+        self._shutdown_finished = False
+        self._listeners_closed = False
+        self._connections_notified = False
+        self._lifespan_shutdown_sent = False
 
         # TLS certificate rotation state. Only used when the config enables
         # `ssl_reload`. `_tls_front_context` is the SSL context shared by all
@@ -191,6 +209,7 @@ class Server:
     async def _serve(self, sockets: list[socket.socket] | None = None) -> None:
         process_id = os.getpid()
 
+        self._served_sockets = sockets
         config = self.config
         if not config.loaded:
             config.load()
@@ -201,11 +220,23 @@ class Server:
         color_message = "Started server process [" + click.style("%d", fg="cyan") + "]"
         logger.info(message, process_id, extra={"color_message": color_message})
 
-        await self.startup(sockets=sockets)
-        if self.should_exit:
-            return
-        await self.main_loop()
-        await self.shutdown(sockets=sockets)
+        try:
+            await self.startup(sockets=sockets)
+            if self.should_exit:
+                return
+            await self.main_loop()
+            await self.shutdown(sockets=sockets)
+        except asyncio.CancelledError:
+            # The task running `serve()` was cancelled by its owner (for
+            # example `task = asyncio.create_task(server.serve(...))` followed
+            # by `task.cancel()`). A bare cancellation would skip `shutdown()`
+            # and leave listening sockets, accepted connections and the ASGI
+            # lifespan call in the loop. Run the full completion sequence to
+            # the end - tolerating further cancellation requests - and only
+            # then let the CancelledError reach the awaiter.
+            self.should_exit = True
+            await self._shutdown_after_cancellation(sockets)
+            raise
 
         message = "Finished server process [%d]"
         color_message = "Finished server process [" + click.style("%d", fg="cyan") + "]"
@@ -252,45 +283,48 @@ class Server:
                 sock_data = sock.share(os.getpid())  # type: ignore[attr-defined]
                 return fromshare(sock_data)
 
-            self.servers: list[asyncio.base_events.Server] = []
+            self.servers = []
             for sock in sockets:
                 is_windows = platform.system() == "Windows"
                 if config.workers > 1 and is_windows:  # pragma: py-not-win32
                     sock = _share_socket(sock)  # type: ignore[assignment]
-                server = await loop.create_server(create_protocol, sock=sock, ssl=ssl_context, backlog=config.backlog)
-                self.servers.append(server)
+                server = await self._create_server(
+                    loop.create_server(create_protocol, sock=sock, ssl=ssl_context, backlog=config.backlog)
+                )
             listeners = sockets
 
         elif config.fd is not None:  # pragma: py-win32
             # Use an existing socket, from a file descriptor.
             sock = socket.fromfd(config.fd, socket.AF_UNIX, socket.SOCK_STREAM)
-            server = await loop.create_server(create_protocol, sock=sock, ssl=ssl_context, backlog=config.backlog)
+            server = await self._create_server(
+                loop.create_server(create_protocol, sock=sock, ssl=ssl_context, backlog=config.backlog)
+            )
             assert server.sockets is not None  # mypy
             listeners = server.sockets
-            self.servers = [server]
 
         elif config.uds is not None:  # pragma: py-win32
             # Create a socket using UNIX domain socket.
             uds_perms = 0o666
             if os.path.exists(config.uds):
                 uds_perms = os.stat(config.uds).st_mode  # pragma: full coverage
-            server = await loop.create_unix_server(
-                create_protocol, path=config.uds, ssl=ssl_context, backlog=config.backlog
+            server = await self._create_server(
+                loop.create_unix_server(create_protocol, path=config.uds, ssl=ssl_context, backlog=config.backlog)
             )
             os.chmod(config.uds, uds_perms)
             assert server.sockets is not None  # mypy
             listeners = server.sockets
-            self.servers = [server]
 
         else:
             # Standard case. Create a socket from a host/port pair.
             try:
-                server = await loop.create_server(
-                    create_protocol,
-                    host=config.host,
-                    port=config.port,
-                    ssl=ssl_context,
-                    backlog=config.backlog,
+                server = await self._create_server(
+                    loop.create_server(
+                        create_protocol,
+                        host=config.host,
+                        port=config.port,
+                        ssl=ssl_context,
+                        backlog=config.backlog,
+                    )
                 )
             except OSError as exc:
                 logger.error(exc)
@@ -299,7 +333,6 @@ class Server:
 
             assert server.sockets is not None
             listeners = server.sockets
-            self.servers = [server]
 
         if sockets is None:
             self._log_started_message(listeners)
@@ -312,6 +345,27 @@ class Server:
         if self._tls_front_context is not None:
             # The startup certificate and key are now in effect, as generation 0.
             self._tls_generation = 0
+
+    async def _create_server(
+        self,
+        server_coro: Coroutine[Any, Any, asyncio.base_events.Server],
+    ) -> asyncio.base_events.Server:
+        """
+        Create an asyncio server through a tracked task and register it.
+
+        `loop.create_server()` suspends once after the server has started
+        serving (its final `sleep(0)`). If the `serve()` task is cancelled in
+        that window, awaiting the coroutine directly would abandon the freshly
+        created `Server` with its accept reader still registered on the loop.
+        Running the coroutine as a separate task lets the cancellation cleanup
+        await it and close the resulting server.
+        """
+        creation = asyncio.create_task(server_coro)
+        self._server_creation_tasks.add(creation)
+        creation.add_done_callback(self._server_creation_tasks.discard)
+        server = await creation
+        self.servers.append(server)
+        return server
 
     def _log_started_message(self, listeners: Sequence[socket.SocketType]) -> None:
         config = self.config
@@ -388,21 +442,120 @@ class Server:
         return False
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        """
+        Run the graceful shutdown sequence.
+
+        Close every listening server (and the sockets the host passed to
+        `serve()`), stop accepting new connections, ask existing connections
+        to finish, wait for in-flight request tasks up to
+        `config.timeout_graceful_shutdown`, cancel and await the rest, and
+        then send `lifespan.shutdown` exactly once when startup completed.
+
+        This method is idempotent and serialized: calling it again after the
+        sequence finished is a no-op, and a call racing with the cancellation
+        cleanup driven by `serve()` joins the same sequence.
+        """
+        if sockets is None:
+            sockets = self._served_sockets
+
+        lock = self._get_shutdown_lock()
+        async with lock:
+            if self._shutdown_finished:
+                return
+            await self._run_shutdown_stages(sockets)
+            self._shutdown_finished = True
+
+    def _get_shutdown_lock(self) -> asyncio.Lock:
+        if self._shutdown_lock is None:
+            self._shutdown_lock = asyncio.Lock()
+        return self._shutdown_lock
+
+    async def _shutdown_after_cancellation(self, sockets: list[socket.socket] | None) -> None:
+        """
+        Finish the cleanup that cancelling the `serve()` task requires and
+        wait for it to complete, even if the task is cancelled again while
+        the cleanup is running.
+        """
+        if getattr(self.lifespan, "startup_complete", False):
+            # Startup was acknowledged: run the full, single shutdown
+            # sequence (listeners, requests with the grace period, lifespan).
+            cleanup = asyncio.create_task(self.shutdown(sockets))
+        else:
+            # Cancellation happened before `lifespan.startup.complete`: wait
+            # for the application's lifespan call to exit without sending
+            # `lifespan.shutdown`.
+            cleanup = asyncio.create_task(self._shutdown_before_startup_complete(sockets))
+        await self._await_cleanup_through_cancellation(cleanup)
+
+    async def _await_cleanup_through_cancellation(self, cleanup: asyncio.Task[None]) -> None:
+        while not cleanup.done():
+            try:
+                # `shield` ensures a further `cancel()` of the serve task only
+                # interrupts this wait; the cleanup task itself keeps running.
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                # Either another cancellation of the serve task interrupted
+                # the wait (cleanup still running), or the cleanup task itself
+                # was cancelled. In both cases re-check the task state.
+                continue
+        if cleanup.cancelled():
+            raise asyncio.CancelledError
+        # Any exception raised by the cleanup sequence already propagated out
+        # of `await asyncio.shield(cleanup)` above.
+
+    async def _shutdown_before_startup_complete(self, sockets: list[socket.socket] | None) -> None:
+        # Close whatever this invocation owns (normally nothing is listening
+        # yet, but the host-provided sockets must still be released).
+        await self._close_listeners(sockets)
+
+        # The lifespan application call runs in its own task. Cancel it so
+        # the application can run its cancellation cleanup, then wait for the
+        # call to exit. No `lifespan.shutdown` is ever sent in this phase.
+        lifespan_task = getattr(self.lifespan, "main_task", None)
+        if lifespan_task is not None and not lifespan_task.done():
+            lifespan_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await lifespan_task
+
+    async def _close_listeners(self, sockets: list[socket.socket] | None) -> None:
+        if self._listeners_closed:
+            return
+        self._listeners_closed = True
+
+        # A listener creation that was interrupted by cancellation may still
+        # be finishing. Wait for it and close the server it produced, which
+        # removes the accept reader from the event loop and closes the socket.
+        for creation in list(self._server_creation_tasks):
+            if not creation.done():
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await creation
+            if creation.done() and not creation.cancelled() and creation.exception() is None:
+                server = creation.result()
+                if server not in self.servers:
+                    self.servers.append(server)
+
+        # Stop accepting new connections. `Server.close()` also closes the
+        # underlying sockets, including a host socket passed via `sock=`.
+        for server in self.servers:
+            server.close()
+        for sock in sockets or []:
+            with contextlib.suppress(OSError):
+                sock.close()
+
+    async def _run_shutdown_stages(self, sockets: list[socket.socket] | None) -> None:
         logger.info("Shutting down")
 
         # TLS reload is no longer available once shutdown has begun.
         self._tls_generation = None
 
-        # Stop accepting new connections.
-        for server in self.servers:
-            server.close()
-        for sock in sockets or []:
-            sock.close()  # pragma: full coverage
+        await self._close_listeners(sockets)
 
         # Request shutdown on all existing connections.
-        for connection in list(self.server_state.connections):
-            connection.shutdown()
-        await asyncio.sleep(0.1)
+        if not self._connections_notified:
+            self._connections_notified = True
+            for connection in list(self.server_state.connections):
+                connection.shutdown()
+            await asyncio.sleep(0.1)
 
         # When 3.10 is not supported anymore, use `async with asyncio.timeout(...):`.
         try:
@@ -415,12 +568,30 @@ class Server:
                 "Cancel %s running task(s), timeout graceful shutdown exceeded",
                 len(self.server_state.tasks),
             )
-            for t in self.server_state.tasks:
-                t.cancel(msg="Task cancelled, timeout graceful shutdown exceeded")
+            pending_tasks = [task for task in list(self.server_state.tasks) if not task.done()]
+            for task in pending_tasks:
+                task.cancel(msg="Task cancelled, timeout graceful shutdown exceeded")
+            # Wait for the cancelled request tasks to finish their exit
+            # cleanup before the lifespan shutdown event is delivered.
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
 
         # Send the lifespan shutdown event, and wait for application shutdown.
         if not self.force_exit:
-            await self.lifespan.shutdown()
+            if not self._lifespan_shutdown_sent:
+                self._lifespan_shutdown_sent = True
+                await self.lifespan.shutdown()
+            else:
+                # The shutdown message was already delivered by an attempt that
+                # cancellation interrupted while awaiting the application's
+                # reply; wait for that same shutdown to complete instead of
+                # sending the message a second time.
+                await self._wait_lifespan_shutdown_complete()
+
+    async def _wait_lifespan_shutdown_complete(self) -> None:
+        shutdown_event = getattr(self.lifespan, "shutdown_event", None)
+        if shutdown_event is not None and not shutdown_event.is_set():
+            await shutdown_event.wait()
 
     async def _wait_tasks_to_complete(self) -> None:
         # Wait for existing connections to finish sending responses.

@@ -4,7 +4,7 @@ import asyncio
 import os
 import signal
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from socket import socket
 
@@ -21,6 +21,8 @@ async def run_server(config: Config, sockets: list[socket] | None = None) -> Asy
     finally:
         await server.shutdown()
         task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 @contextmanager

@@ -43,12 +43,18 @@ class LifespanOn:
         self.shutdown_failed = False
         self.should_exit = False
         self.state: dict[str, Any] = {}
+        # The task running the ASGI lifespan call (`main`). Kept as a strong
+        # reference so the application call can be cancelled and awaited when
+        # the server task is cancelled before startup completed.
+        self.main_task: asyncio.Task[None] | None = None
+        # Set exactly when the application sent `lifespan.startup.complete`.
+        self.startup_complete = False
 
     async def startup(self) -> None:
         self.logger.info("Waiting for application startup.")
 
         loop = asyncio.get_event_loop()
-        main_lifespan_task = loop.create_task(self.main())  # noqa: F841
+        self.main_task = loop.create_task(self.main())
         # Keep a hard reference to prevent garbage collection
         # See https://github.com/encode/uvicorn/pull/972
         startup_event: LifespanStartupEvent = {"type": "lifespan.startup"}
@@ -110,6 +116,7 @@ class LifespanOn:
         if message["type"] == "lifespan.startup.complete":
             assert not self.startup_event.is_set(), STATE_TRANSITION_ERROR
             assert not self.shutdown_event.is_set(), STATE_TRANSITION_ERROR
+            self.startup_complete = True
             self.startup_event.set()
 
         elif message["type"] == "lifespan.startup.failed":

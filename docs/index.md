@@ -165,6 +165,109 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
+#### Cancelling `Server.serve()` from the host
+
+When Uvicorn runs inside an event loop that the host owns, the host typically
+runs `server.serve()` as a task and stops the service by cancelling that task.
+`Server.serve()` handles the cancellation itself: the `CancelledError` is
+caught, the same graceful shutdown sequence as a signal-driven exit is run to
+completion (protected against further cancellation requests), and only then is
+the `CancelledError` re-raised so the awaiting host observes it.
+
+The host must therefore cancel the task and **await it**, catching
+`asyncio.CancelledError`:
+
+```py title="embedded_server.py"
+import asyncio
+import socket
+
+import uvicorn
+
+
+async def app(scope, receive, send):
+    if scope["type"] == "lifespan":
+        while True:
+            message = await receive()
+            if message["type"] == "lifespan.startup":
+                await send({"type": "lifespan.startup.complete"})
+            elif message["type"] == "lifespan.shutdown":
+                await send({"type": "lifespan.shutdown.complete"})
+                return
+        return
+
+    await send({"type": "http.response.start", "status": 200, "headers": []})
+    await send({"type": "http.response.body", "body": b"Hello", "more_body": False})
+
+
+async def main():
+    # Option A: the host creates the listening TCP socket and hands it over.
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(128)
+
+    config = uvicorn.Config(
+        app,
+        lifespan="on",
+        timeout_graceful_shutdown=10,
+    )
+    server = uvicorn.Server(config)
+    serve_task = asyncio.create_task(server.serve(sockets=[sock]))
+
+    try:
+        # `server.started` becomes True once the listeners are up.
+        while not server.started:
+            await asyncio.sleep(0.01)
+
+        # ... serve traffic until the host decides to stop ...
+    finally:
+        serve_task.cancel()
+        try:
+            await serve_task
+        except asyncio.CancelledError:
+            # Cleanup has finished by this point.
+            pass
+
+    # `sock` (and every listener Uvicorn created) is now closed.
+    assert sock.fileno() == -1
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+Passing `sockets=None` (the default) makes Uvicorn bind `Config.host` /
+`Config.port` itself; the cancel-and-await pattern is identical, and the
+server-created listeners are closed on exit. The chosen port can be read after
+`server.started` via `server.servers[0].sockets[0].getsockname()`.
+
+The cancellation contract is:
+
+* After the awaited task raises `CancelledError`, every listener created by
+  the server **and** every socket passed in `sockets=` is closed and no longer
+  accepts connections.
+* Cancellation before the app sends `lifespan.startup.complete` waits for the
+  app's lifespan call to exit (the lifespan task is cancelled, so an app that
+  handles task cancellation can run its cleanup) and does **not** send
+  `lifespan.shutdown`.
+* If `lifespan.startup.complete` was sent, the app receives exactly one
+  `lifespan.shutdown`, even if cancellation arrives in the window between the
+  startup receipt and the listener being created. Once the shutdown message
+  has been delivered, a later cancellation cannot interrupt that shutdown.
+* With listening started, new connections are refused immediately. In-flight
+  HTTP requests that finish within `timeout_graceful_shutdown` still deliver
+  their responses; requests past the grace period have their tasks cancelled,
+  and the server waits for those tasks' exit cleanup before sending
+  `lifespan.shutdown`.
+* If a normal shutdown is already in progress when the task is cancelled, the
+  cancellation only completes that same shutdown (the lifespan event is sent
+  once). Cancelling again while cleanup is running does not abort it; the
+  awaiter still waits for the lifespan call and all sockets to close before
+  receiving `CancelledError`.
+* When the serve task is never cancelled, the previous behaviour is unchanged:
+  set `server.should_exit = True` (or let a signal handler do so) and await
+  `server.serve()`, or call `await server.shutdown()` directly.
+
 ### Running with Gunicorn
 
 !!! warning
